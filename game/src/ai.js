@@ -1,59 +1,132 @@
-// AI rivals: follow a racing line ahead of the car, brake for corners by their
-// curvature, and rubber-band to the player so the field stays close and the
-// last lap is always contested. The same driver also steers the player car
-// in the screenshot scenes.
+// ai.js — AI drivers for TIDEBREAK NIGHT GP.
+// Each AI follows the racing line (a lookahead point on the centerline),
+// brakes before corners using the corner apex speeds, and rubber-bands
+// against the player's total progress. Wobble comes only from a per-driver
+// seeded value — no Math.random here.
 
-import { PHYSICS } from './config.js';
-import { pointAt } from './track.js';
+import { trackLength, trackPointAt } from './tracks.js';
+import { lapProgress } from './physics.js';
 
-/** Shortest signed angle from `from` to `to`, in [-PI, PI]. */
-function angleDiff(to, from) {
-  let d = to - from;
-  while (d > Math.PI) d -= 2 * Math.PI;
-  while (d < -Math.PI) d += 2 * Math.PI;
-  return d;
+const KMH_TO_PX = 520 / 238;
+
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
 }
 
-/**
- * Drive `car` on `track`. `playerProgress` is the player's continuous race
- * distance; rivals ahead of it ease off slightly and rivals behind it push
- * harder, so the pack never strings out. Returns a physics input.
- */
-export function driveAI(car, track, dt, playerProgress) {
-  const speed = car.speed;
-  const lookahead = 70 + speed * 0.42;
-  const target = pointAt(track, car.s + lookahead);
-  // Aim slightly inside the corner: the racing line cuts the apex.
-  const corner = pointAt(track, car.s + lookahead * 1.6);
-  const curveAhead = corner.curvature;
-  const lateral = Math.max(-22, Math.min(22, -curveAhead * 2600));
-  const aimX = target.x - Math.sin(target.angle) * lateral;
-  const aimY = target.y + Math.cos(target.angle) * lateral;
-  const wantAngle = Math.atan2(aimY - car.y, aimX - car.x);
-  const steer = Math.max(-1, Math.min(1, angleDiff(wantAngle, car.angle) * 2.4));
+function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
+}
 
-  // Target speed from the corner ahead: tight bends need braking, straights
-  // are flat out. Skill scales the corner speed a fast rival carries.
-  const skill = car.spec.skill ?? 0.9;
-  const cornerSlow = Math.min(1, Math.abs(curveAhead) * 900);
-  let targetSpeed = (car.spec.topSpeed ?? PHYSICS.topSpeed) * (1 - 0.62 * cornerSlow);
-  targetSpeed *= 0.9 + 0.1 * skill;
+// Tiny deterministic hash -> [0, 1) from a driver name. Seeds the wobble.
+function seedFromName(name) {
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 10000) / 10000;
+}
 
-  // Rubber-band: up to +/-10% around the player so the race stays a race.
-  if (playerProgress != null) {
-    const gap = playerProgress - car.progress;
-    const band = Math.max(-0.1, Math.min(0.1, gap / track.length * 1.4));
-    targetSpeed *= 1 + band;
+export function createAiDriver(driver, track, carClass) {
+  return {
+    driver,
+    track,
+    carClass,
+    skill: driver.skill ?? 0.9,
+    seed: seedFromName(driver.name),
+    wobblePhase: seedFromName(driver.name) * Math.PI * 2,
+    time: 0,
+  };
+}
+
+export function updateAiDriver(ai, state, rivals, dt, track) {
+  ai.time += dt;
+  const total = trackLength(track);
+  const prog = lapProgress(state, track);
+  const speed = Math.abs(state.speed);
+  const cc = ai.carClass;
+
+  // --- target point: lookahead scales with speed ---------------------------
+  // If the car is off the road, aim at the nearest centerline point to
+  // recover instead of chasing a far lookahead point.
+  const lookahead = 120 + speed * 0.55;
+  const wobble =
+    Math.sin(ai.time * 0.9 + ai.wobblePhase) * 14 * (1 - ai.skill + 0.15);
+  const recovering = prog.gap > track.width;
+  const aimDist = recovering ? prog.progress : prog.progress + lookahead;
+  const target = trackPointAt(track, aimDist);
+  // Offset the target laterally by the wobble so drivers don't run identical lines.
+  const tx = target.x + Math.cos(target.angle + Math.PI / 2) * wobble;
+  const ty = target.y + Math.sin(target.angle + Math.PI / 2) * wobble;
+
+  const desired = Math.atan2(ty - state.y, tx - state.x);
+  const angleErr = wrapAngle(desired - state.angle);
+  const steerThreshold = 0.06 + (1 - ai.skill) * 0.12;
+  const left = angleErr < -steerThreshold;
+  const right = angleErr > steerThreshold;
+
+  // --- corner braking: find the next corner ahead ---------------------------
+  let targetSpeed = cc.topSpeed * KMH_TO_PX;
+  const corners = track.corners || [];
+  let nearestCornerDist = Infinity;
+  let nearestApex = 200;
+  for (const corner of corners) {
+    // Distance along the loop from the car to this corner point.
+    const cornerDist = cornerPointDist(track, prog.progress, corner);
+    if (cornerDist > 0 && cornerDist < nearestCornerDist) {
+      nearestCornerDist = cornerDist;
+      nearestApex = corner.apex;
+    }
+  }
+  if (nearestCornerDist < Infinity) {
+    // Apex speed (km/h) -> px/s; brake earlier for lower skill. Squared
+    // falloff so braking bites well before the corner, not just at it.
+    const apexPx = nearestApex * KMH_TO_PX;
+    const brakeDistance = 520 + (1 - ai.skill) * 260;
+    if (nearestCornerDist < brakeDistance && speed > apexPx) {
+      const t = clamp(nearestCornerDist / brakeDistance, 0, 1);
+      targetSpeed = apexPx + (targetSpeed - apexPx) * t * t;
+    }
+  }
+  // Slow for a big heading error: the car is not lined up for what's ahead.
+  if (Math.abs(angleErr) > 0.4) targetSpeed = Math.min(targetSpeed, 300);
+
+  // --- rubber-banding vs the player (rivals[0] is the player) ---------------
+  const player = rivals && rivals.length > 0 ? rivals[0] : null;
+  if (player && typeof player.totalProgress === 'number') {
+    const gap = player.totalProgress - state.totalProgress;
+    if (gap > 600) targetSpeed *= 1.06; // far behind: catch up
+    else if (gap < -600) targetSpeed *= 0.95; // far ahead: ease off
   }
 
-  const throttle = speed < targetSpeed ? 1 : 0;
-  const brake = speed > targetSpeed + 45;
-  return { throttle, brake, steer, handbrake: false };
+  // --- drift on sharp turns when the car supports it ------------------------
+  const handbrake = Math.abs(angleErr) > 0.55 && speed > 200 && cc.drift >= 70;
+  const up = speed < targetSpeed;
+  const down = speed > targetSpeed * 1.08;
+
+  return { up, down, left, right, handbrake };
 }
 
-/** Autopilot for the screenshot scenes: the AI driver, at full pace. */
-export function driveAutopilot(car, track, dt) {
-  const input = driveAI(car, track, dt, null);
-  input.throttle = 1;
-  return input;
+// Distance along the loop from `progress` to a corner (0..total).
+// Corners store `at` as an index into track.points, so convert via the
+// polyline: approximate by the point's own distance along the loop.
+function cornerPointDist(track, progress, corner) {
+  const pts = track.points;
+  const total = trackLength(track);
+  let acc = 0;
+  let cornerDist = 0;
+  for (let i = 0; i < pts.length; i++) {
+    if (i === corner.at) {
+      cornerDist = acc;
+      break;
+    }
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    acc += Math.hypot(b[0] - a[0], b[1] - a[1]);
+  }
+  let d = cornerDist - progress;
+  if (d < 0) d += total;
+  return d;
 }

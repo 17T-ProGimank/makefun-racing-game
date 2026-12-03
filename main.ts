@@ -1,93 +1,59 @@
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+// Sunbreak Coast GP — make.fun entrypoint (Node 22, standard library only).
+//
+// Copies this entry's game/ and screenshots/ into MAKEFUN_OUTPUT_DIR
+// (default /output) and writes /output/dossier.json with the vendored
+// make.fun library. Deterministic: two runs from the same tree produce
+// byte-identical output (same files, same canonical dossier bytes).
+//
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDossier, DossierError } from './vendor/makefun-game.ts';
+import type { DossierCaps } from './vendor/makefun-game.ts';
 
-// Entry root: the directory this file lives in.
-const ENTRY_ROOT = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const CAPS: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
-};
+// Start from a clean output directory so a stale file from an earlier
+// run can never leak into the entry or break byte-identical reruns.
+rmSync(out, { recursive: true, force: true });
+mkdirSync(out, { recursive: true });
 
-const COPY_DIRS = ['game', 'screenshots'] as const;
+const gameSrc = join(here, 'game');
+const shotsSrc = join(here, 'screenshots');
+if (!existsSync(gameSrc)) {
+  console.error('main.ts: game/ is missing beside main.ts');
+  process.exitCode = 1;
+} else if (!existsSync(shotsSrc)) {
+  console.error('main.ts: screenshots/ is missing beside main.ts');
+  process.exitCode = 1;
+} else {
+  cpSync(gameSrc, join(out, 'game'), { recursive: true });
+  cpSync(shotsSrc, join(out, 'screenshots'), { recursive: true });
 
-/**
- * Recursively copy files from srcDir into destDir.
- * Files only, no symlinks. Entries are visited in sorted order so the
- * copy (and therefore the dossier) is deterministic across runs.
- */
-function copyTree(srcDir: string, destDir: string): void {
-  if (!fs.existsSync(srcDir)) {
-    return;
-  }
-  fs.mkdirSync(destDir, { recursive: true });
-  const entries = fs.readdirSync(srcDir, { withFileTypes: true });
-  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const entry of entries) {
-    const src = path.join(srcDir, entry.name);
-    const dest = path.join(destDir, entry.name);
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
-    if (entry.isDirectory()) {
-      copyTree(src, dest);
-    } else if (entry.isFile()) {
-      const rel = path.relative(ENTRY_ROOT, src);
-      if (rel.length > GAME_PATH_MAX_BYTES) {
-        throw new DossierError(`game path too long: ${rel} (${rel.length} > ${GAME_PATH_MAX_BYTES})`);
-      }
-      fs.copyFileSync(src, dest);
-    }
-  }
-}
-
-function main(): void {
-  fs.mkdirSync(OUT_DIR, { recursive: true });
-
-  for (const dir of COPY_DIRS) {
-    copyTree(path.join(ENTRY_ROOT, dir), path.join(OUT_DIR, dir));
-  }
-
-  // Sanity check on the entry point before handing off to the dossier builder.
-  const indexHtml = path.join(OUT_DIR, 'game', 'index.html');
-  if (fs.existsSync(indexHtml)) {
-    const size = fs.statSync(indexHtml).size;
-    if (size > INDEX_HTML_MAX_BYTES) {
-      throw new DossierError(
-        `game/index.html too large: ${size} bytes > ${INDEX_HTML_MAX_BYTES} bytes`,
-      );
-    }
-  }
-
-  let dossier: Uint8Array;
+  // The scorer's own caps (kit gate.json): the text cap shapes the
+  // dossier bytes; the rest refuse an entry the scorer would refuse —
+  // more than 4 screenshots or one over 256 KiB, more than 993 files
+  // in game/ or 48 MiB of game files in all, or a game/ path over
+  // 1000 bytes.
+  const caps: DossierCaps = {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 50331648,
+    game_path_max_bytes: 1000,
+  };
   try {
-    dossier = buildDossier(OUT_DIR, CAPS);
+    writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+    console.log(`Sunbreak Coast GP entry written to ${out}`);
   } catch (err) {
     if (err instanceof DossierError) {
-      process.stderr.write(`\nDossier refused:\n${err.message}\n`);
-      process.exit(1);
+      console.error(`main.ts: no dossier.json written: ${err.message}`);
+      process.exitCode = 1;
+    } else {
+      throw err;
     }
-    throw err;
   }
-
-  if (dossier.length > DOSSIER_MAX_BYTES) {
-    process.stderr.write(
-      `\nDossier refused:\ndossier is ${dossier.length} bytes, over the ${DOSSIER_MAX_BYTES} byte limit\n`,
-    );
-    process.exit(1);
-  }
-
-  fs.writeFileSync(path.join(OUT_DIR, 'dossier.json'), dossier);
-  process.stderr.write(
-    `dossier written: ${dossier.length} bytes (${DOSSIER_MAX_IMAGES} images max, ${CAPS.screenshots.max} screenshots allowed)\n`,
-  );
 }
-
-main();

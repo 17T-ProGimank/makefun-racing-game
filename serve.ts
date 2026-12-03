@@ -1,58 +1,46 @@
-import * as fs from 'node:fs';
-import * as http from 'node:http';
-import * as path from 'node:path';
+// serve.ts — tiny static server for local play-testing.
+// node serve.ts  →  http://localhost:8080  (serves game/ at the root)
+// Node 22+ stdlib only, no dependencies.
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// Static server for local testing: serves game/ on http://localhost:8080
-// Stdlib only. No directory listing.
+const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
+const port = Number(process.env.PORT || 8080);
 
-const ENTRY_ROOT = path.dirname(fileURLToPath(import.meta.url));
-const GAME_DIR = path.join(ENTRY_ROOT, 'game');
-const PORT = 8080;
-
-const CONTENT_TYPES: Record<string, string> = {
+const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
   '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.ico': 'image/x-icon',
 };
 
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url ?? '/', 'http://localhost');
-  let pathname = decodeURIComponent(url.pathname);
-  if (pathname === '/') {
-    pathname = '/index.html';
-  }
-
-  // Resolve inside GAME_DIR and reject any escape attempt.
-  const filePath = path.normalize(path.join(GAME_DIR, pathname));
-  if (!filePath.startsWith(GAME_DIR + path.sep)) {
-    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('Forbidden\n');
-    return;
-  }
-
-  fs.stat(filePath, (err, stats) => {
-    if (err || !stats.isFile()) {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Not found\n');
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    let path = decodeURIComponent(url.pathname);
+    if (path === '/') path = '/index.html';
+    const file = resolve(join(root, normalize(path)));
+    if (!file.startsWith(root + '/') && file !== root) {
+      res.writeHead(403);
+      res.end('Forbidden');
       return;
     }
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = CONTENT_TYPES[ext] ?? 'application/octet-stream';
-    res.writeHead(200, { 'content-type': contentType });
-    fs.createReadStream(filePath).pipe(res);
-  });
+    const data = await readFile(file);
+    res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream' });
+    res.end(data);
+  } catch {
+    res.writeHead(404);
+    res.end('Not found');
+  }
 });
 
-server.listen(PORT, () => {
-  process.stdout.write(`Serving game/ at http://localhost:${PORT}/\n`);
+server.listen(port, () => {
+  console.log(`Sunbreak Coast GP at http://localhost:${port}/`);
 });

@@ -1,260 +1,183 @@
-// tracks.js — the 3 circuits of Sunbreak Coast GP.
-// Each track is a closed Catmull-Rom spline through hand-placed control
-// points, sampled into a dense centreline with arc-length, curvature,
-// corners, boost pads and oil slicks. Nothing here is copied from any
-// earlier entry: these shapes were drawn for this game only.
+// tracks.js — the 3 circuits of Crimson Mesa GP: centreline, corners, pads, slicks.
+// Every track is a closed polyline in 1280x800 canvas space. Sampling + smoothing
+// happens in buildTrack(): dense samples, light corner rounding, cumulative length.
+// Corner / pad / slick positions are given as progress t (0..1 along the lap) so
+// they always sit exactly on the centreline, whatever the sampling does.
 
-function catmullRom(p0, p1, p2, p3, t) {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return {
-    x: 0.5 * (2 * p1.x + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
-    y: 0.5 * (2 * p1.y + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
-  };
-}
+export const CARS = [
+  { id: 0, name: 'Ember Dart', kind: 'dart', color: '#ff2e4d', dark: '#8f0f22', speed: 0.98, accel: 0.92, grip: 0.86, desc: 'Open-wheel dart — top speed, twitchy' },
+  { id: 1, name: 'Mesa GT', kind: 'gt', color: '#ffb400', dark: '#8a5c00', speed: 0.90, accel: 0.95, grip: 0.94, desc: 'Balanced GT coupe — easy to drive fast' },
+  { id: 2, name: 'Canyon Hauler', kind: 'pickup', color: '#22c55e', dark: '#14532d', speed: 0.84, accel: 0.88, grip: 0.98, desc: 'Chunky pickup — planted, forgiving' },
+  { id: 3, name: 'Solstice Proto', kind: 'proto', color: '#22d3ee', dark: '#155e75', speed: 0.94, accel: 0.99, grip: 0.90, desc: 'Sleek prototype — best drift, loose rear' },
+];
 
-// Small deterministic RNG so decorations are identical every run.
-function makeRng(seed) {
-  let s = seed >>> 0;
-  return function () {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
-}
+export const DRIVERS = [
+  { name: 'YOU', color: '#ff2e4d' },
+  { name: 'Vera Kross', color: '#ffb400' },
+  { name: 'Dario Flint', color: '#22c55e' },
+  { name: 'Mina Sol', color: '#22d3ee' },
+  { name: 'Rex Boulder', color: '#a855f7' },
+  { name: 'Tara Quinn', color: '#f97316' },
+  { name: 'Ivo Marsh', color: '#e5e7eb' },
+  { name: 'Lena Frost', color: '#ec4899' },
+];
 
 export const TRACK_DEFS = [
   {
-    id: 'crescent',
-    name: 'Crescent Bay',
-    subtitle: 'The breaking-wave circuit — bridge straight, hairpin, sea on both sides',
-    width: 72,
-    sea: '#1fb6c9',
-    seaDeep: '#0d8aa5',
-    sand: '#f2d9a0',
-    grass: '#7ec850',
-    lengthLabel: '4.1 km',
-    cornersLabel: '9 corners',
-    // A bold crescent: long bridge straight along the bottom, a tight
-    // hairpin at the west end, a sweeping arc up the east side.
-    controlPoints: [
-      { x: 560, y: 648 }, { x: 340, y: 652 }, { x: 190, y: 606 },
-      { x: 118, y: 488 }, { x: 138, y: 348 }, { x: 270, y: 255 },
-      { x: 455, y: 210 }, { x: 625, y: 225 }, { x: 800, y: 270 },
-      { x: 922, y: 348 }, { x: 940, y: 478 }, { x: 852, y: 582 },
-      { x: 700, y: 640 },
+    id: 0, name: 'Crimson Mesa GP', short: 'CRIMSON MESA',
+    subtitle: 'Golden-hour desert canyon — lightning-bolt zigzag',
+    weather: 'SUNSET — DRY', grip: 0.92, timeOfDay: 'Golden hour',
+    width: 52,
+    // Lightning-bolt zigzag: stepped teeth, no oval anywhere.
+    // First point is mid-straight so the start/finish sits on a straight.
+    points: [
+      [360, 620], [540, 620], [540, 360], [820, 360], [820, 620],
+      [1090, 620], [1090, 340], [900, 340], [900, 170], [620, 170],
+      [620, 340], [380, 340], [380, 170], [180, 170], [180, 620],
     ],
     corners: [
-      { at: 0.21, name: 'Wave Hairpin', severity: 3 },
-      { at: 0.35, name: 'Palm Esses', severity: 2 },
-      { at: 0.50, name: 'Crescent Sweep', severity: 1 },
-      { at: 0.73, name: 'Lighthouse Bend', severity: 2 },
-      { at: 0.88, name: 'Bridge Approach', severity: 1 },
+      { t: 0.095, name: 'EMBER DESCENT' },
+      { t: 0.185, name: 'MESA CHICANE' },
+      { t: 0.30, name: 'SERPENT SWITCHBACK' },
+      { t: 0.385, name: 'BOLT HAIRPIN' },
+      { t: 0.55, name: 'CANYON KINK' },
+      { t: 0.66, name: 'SUNSET SWEEPER' },
+      { t: 0.78, name: 'RIDGE ESSes' },
+      { t: 0.90, name: 'THUNDER TURN' },
     ],
-    pads: [{ at: 0.47 }, { at: 0.90 }],
-    slicks: [{ at: 0.30 }, { at: 0.66 }],
-    bridgeStraight: true,
-    startAngle: Math.PI, // heading west along the bottom straight
-    seed: 11,
+    pads: [{ t: 0.05 }, { t: 0.36 }, { t: 0.62 }, { t: 0.84 }],
+    slicks: [{ t: 0.24 }, { t: 0.48 }, { t: 0.72 }],
   },
   {
-    id: 'volcano',
-    name: 'Volcano Ring',
-    subtitle: 'A ring around the cone — brake late, survive the inner hairpin',
-    width: 68,
-    sea: '#23a8b8',
-    seaDeep: '#0f7f96',
-    sand: '#ecd197',
-    grass: '#6fb84f',
-    lengthLabel: '3.8 km',
-    cornersLabel: '8 corners',
-    // A ring with one section diving inward to a hairpin around the cone.
-    controlPoints: [
-      { x: 550, y: 652 }, { x: 330, y: 648 }, { x: 192, y: 588 },
-      { x: 142, y: 468 }, { x: 172, y: 338 }, { x: 282, y: 228 },
-      { x: 432, y: 188 }, { x: 600, y: 198 }, { x: 728, y: 258 },
-      { x: 656, y: 330 }, { x: 758, y: 398 }, { x: 818, y: 498 },
-      { x: 738, y: 598 }, { x: 622, y: 652 },
+    id: 1, name: 'Alpine Lake GP', short: 'ALPINE LAKE',
+    subtitle: 'Lakeside switchback "Z" with a lakeside hairpin',
+    weather: 'SUNSET — DRY', grip: 0.90, timeOfDay: 'Late afternoon',
+    width: 50,
+    points: [
+      [640, 180], [1080, 180], [1080, 380], [560, 380], [560, 560],
+      [1080, 560], [1080, 690], [200, 690], [200, 180],
     ],
     corners: [
-      { at: 0.21, name: 'Ash Hairpin', severity: 3 },
-      { at: 0.38, name: 'Crater Climb', severity: 2 },
-      { at: 0.58, name: 'Cone Hairpin', severity: 3 },
-      { at: 0.73, name: 'Lava Esses', severity: 2 },
-      { at: 0.88, name: 'Ember Straight', severity: 1 },
+      { t: 0.10, name: 'LAKE HAIRPIN' },
+      { t: 0.28, name: 'SWITCHBACK Z' },
+      { t: 0.44, name: 'PINE ESSes' },
+      { t: 0.60, name: 'SUMMIT KINK' },
+      { t: 0.76, name: 'GLACIER TURN' },
+      { t: 0.92, name: 'SHORE SWEEPER' },
     ],
-    pads: [{ at: 0.24 }, { at: 0.80 }],
-    slicks: [{ at: 0.52 }, { at: 0.72 }],
-    volcano: true,
-    startAngle: Math.PI,
-    seed: 23,
+    pads: [{ t: 0.06 }, { t: 0.40 }, { t: 0.68 }],
+    slicks: [{ t: 0.22 }, { t: 0.52 }, { t: 0.82 }],
   },
   {
-    id: 'crosswind',
-    name: 'Crosswind Eight',
-    subtitle: 'A figure-8 with a bridge crossover — two lobes, one brave line',
-    width: 70,
-    sea: '#1ea8c4',
-    seaDeep: '#0c86a0',
-    sand: '#f0d69c',
-    grass: '#79c254',
-    lengthLabel: '4.4 km',
-    cornersLabel: '10 corners',
-    // A true figure-8: the spline passes through the centre point twice,
-    // once for each lobe, so the road crosses itself on a bridge.
-    controlPoints: [
-      { x: 550, y: 380 }, { x: 762, y: 198 }, { x: 948, y: 380 },
-      { x: 760, y: 562 }, { x: 550, y: 380 }, { x: 340, y: 562 },
-      { x: 152, y: 380 }, { x: 338, y: 198 },
+    id: 2, name: 'Sunset Coast GP', short: 'SUNSET COAST',
+    subtitle: 'Serpentine coast road at sunset',
+    weather: 'SUNSET — DRY', grip: 0.92, timeOfDay: 'Sunset',
+    width: 50,
+    points: [
+      [250, 650], [350, 650], [450, 450], [650, 450], [750, 650],
+      [950, 650], [1050, 450], [1150, 450], [1150, 200], [900, 200],
+      [800, 380], [550, 380], [450, 200], [150, 200], [150, 650],
     ],
     corners: [
-      { at: 0.11, name: 'North Loop', severity: 2 },
-      { at: 0.27, name: 'Bridge Dive', severity: 3 },
-      { at: 0.38, name: 'South Loop', severity: 2 },
-      { at: 0.50, name: 'Crosswind Kink', severity: 1 },
-      { at: 0.65, name: 'Crossover', severity: 3 },
-      { at: 0.77, name: 'Headland Turn', severity: 2 },
+      { t: 0.08, name: 'DUNE SWEEPER' },
+      { t: 0.22, name: 'COAST ESSes' },
+      { t: 0.36, name: 'SERPENT COAST' },
+      { t: 0.50, name: 'CLIFF HAIRPIN' },
+      { t: 0.64, name: 'TIDE TURN' },
+      { t: 0.78, name: 'PALM KINK' },
+      { t: 0.90, name: 'HARBOUR BEND' },
     ],
-    pads: [{ at: 0.18 }, { at: 0.62 }],
-    slicks: [{ at: 0.36 }, { at: 0.82 }],
-    bridge: { x: 550, y: 380, angle: -0.6 },
-    startAngle: -Math.PI / 2,
-    seed: 37,
+    pads: [{ t: 0.04 }, { t: 0.30 }, { t: 0.58 }, { t: 0.86 }],
+    slicks: [{ t: 0.18 }, { t: 0.46 }, { t: 0.74 }],
   },
 ];
 
-const SAMPLES_PER_SEGMENT = 18;
+function dist(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
 
-export function prepareTrack(def) {
-  const cps = def.controlPoints;
-  const n = cps.length;
-  const pts = [];
-  for (let i = 0; i < n; i++) {
-    const p0 = cps[(i - 1 + n) % n];
-    const p1 = cps[i];
-    const p2 = cps[(i + 1) % n];
-    const p3 = cps[(i + 2) % n];
-    for (let s = 0; s < SAMPLES_PER_SEGMENT; s++) {
-      pts.push(catmullRom(p0, p1, p2, p3, s / SAMPLES_PER_SEGMENT));
+// Dense-sample a closed polyline, then 2 passes of light smoothing to round corners.
+export function buildTrack(def) {
+  const raw = def.points;
+  const dense = [];
+  const SEG = 6;
+  for (let i = 0; i < raw.length; i++) {
+    const a = raw[i], b = raw[(i + 1) % raw.length];
+    const n = Math.max(2, Math.round(dist(a, b) / SEG));
+    for (let k = 0; k < n; k++) {
+      dense.push([a[0] + (b[0] - a[0]) * (k / n), a[1] + (b[1] - a[1]) * (k / n)]);
     }
   }
-  const count = pts.length;
-  const cum = new Array(count + 1);
-  cum[0] = 0;
-  for (let i = 0; i < count; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % count];
-    cum[i + 1] = cum[i] + Math.hypot(b.x - a.x, b.y - a.y);
+  let pts = dense;
+  for (let pass = 0; pass < 2; pass++) {
+    const sm = pts.map((p, i) => {
+      const q = pts[(i - 1 + pts.length) % pts.length];
+      const r = pts[(i + 1) % pts.length];
+      return [(q[0] + p[0] * 2 + r[0]) / 4, (q[1] + p[1] * 2 + r[1]) / 4];
+    });
+    pts = sm;
   }
-  const total = cum[count];
-  // Per-sample curvature (signed turn per unit length), smoothed.
-  const curvature = new Array(count);
-  for (let i = 0; i < count; i++) {
-    const a = pts[(i - 2 + count) % count];
-    const b = pts[(i + 2) % count];
-    const angA = Math.atan2(pts[(i + 1) % count].y - a.y, pts[(i + 1) % count].x - a.x);
-    const angB = Math.atan2(b.y - pts[(i - 1 + count) % count].y, b.x - pts[(i - 1 + count) % count].x);
-    let d = angB - angA;
-    while (d > Math.PI) d -= 2 * Math.PI;
-    while (d < -Math.PI) d += 2 * Math.PI;
-    curvature[i] = d / Math.max(1, cum[Math.min(i + 2, count)] - cum[Math.max(i - 2, 0)]);
-  }
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of pts) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-  }
-  const at = (frac) => {
-    const d = ((frac % 1) + 1) % 1 * total;
-    return sampleAt(pts, cum, total, d);
-  };
-  const track = {
-    def, name: def.name, subtitle: def.subtitle, width: def.width,
-    pts, cum, total, curvature,
-    bounds: { minX, minY, maxX, maxY },
-    corners: def.corners,
-    pads: def.pads.map((p) => ({ ...at(p.at), at: p.at, cool: 0 })),
-    slicks: def.slicks.map((s) => ({ ...at(s.at), at: s.at })),
-    bridge: def.bridge || null,
-    volcano: !!def.volcano,
-    bridgeStraight: !!def.bridgeStraight,
-    startAngle: def.startAngle,
-    decorations: buildDecorations(def, pts, cum, total),
-  };
-  track.sampleAt = (d) => sampleAt(pts, cum, total, d);
-  track.nearest = (x, y, hint) => nearestPoint(track, x, y, hint);
+  const cum = [0];
+  for (let i = 1; i <= pts.length; i++) cum.push(cum[i - 1] + dist(pts[i - 1], pts[i % pts.length]));
+  const total = cum[pts.length];
+  const track = { ...def, pts, cum, total, lengthKm: (total / 1000).toFixed(2) };
+  track.corners = def.corners.map((c) => ({ ...c, ...trackPointAt(track, c.t * total) }));
+  track.pads = def.pads.map((p) => ({ ...p, ...trackPointAt(track, p.t * total) }));
+  track.slicks = def.slicks.map((s) => ({ ...s, ...trackPointAt(track, s.t * total) }));
+  track.start = trackPointAt(track, 0);
   return track;
 }
 
-function sampleAt(pts, cum, total, d) {
+export function trackPointAt(track, d) {
+  const total = track.total;
   d = ((d % total) + total) % total;
-  let lo = 0, hi = cum.length - 1;
-  while (lo < hi - 1) {
-    const mid = (lo + hi) >> 1;
-    if (cum[mid] <= d) lo = mid; else hi = mid;
-  }
-  const i = lo % pts.length;
-  const j = (i + 1) % pts.length;
-  const segLen = cum[i + 1] - cum[i] || 1;
-  const t = (d - cum[i]) / segLen;
-  const x = pts[i].x + (pts[j].x - pts[i].x) * t;
-  const y = pts[i].y + (pts[j].y - pts[i].y) * t;
-  return { x, y, angle: Math.atan2(pts[j].y - pts[i].y, pts[j].x - pts[i].x), idx: i, along: d };
+  let lo = 0, hi = track.cum.length - 1;
+  while (lo < hi - 1) { const mid = (lo + hi) >> 1; if (track.cum[mid] <= d) lo = mid; else hi = mid; }
+  const i = lo % track.pts.length, j = (i + 1) % track.pts.length;
+  const seg = track.cum[i + 1] - track.cum[i] || 1;
+  const f = (d - track.cum[i]) / seg;
+  const x = track.pts[i][0] + (track.pts[j][0] - track.pts[i][0]) * f;
+  const y = track.pts[i][1] + (track.pts[j][1] - track.pts[i][1]) * f;
+  return { x, y, angle: Math.atan2(track.pts[j][1] - track.pts[i][1], track.pts[j][0] - track.pts[i][0]), index: i };
 }
 
-function nearestPoint(track, x, y, hint) {
-  const { pts, cum, total } = track;
-  const count = pts.length;
-  let best = -1;
-  let bestD2 = Infinity;
-  const start = hint == null ? 0 : hint;
-  const span = hint == null ? count : 90;
-  for (let k = 0; k < span; k++) {
-    const i = (start - 45 + k + count * 2) % count;
-    const dx = pts[i].x - x;
-    const dy = pts[i].y - y;
-    const d2 = dx * dx + dy * dy;
-    if (d2 < bestD2) { bestD2 = d2; best = i; }
-  }
-  // If the windowed search lands far away, the car may have teleported
-  // (grid start, reset): fall back to a full scan.
-  if (bestD2 > 120 * 120) {
-    for (let i = 0; i < count; i++) {
-      const dx = pts[i].x - x;
-      const dy = pts[i].y - y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestD2) { bestD2 = d2; best = i; }
-    }
-  }
-  const j = (best + 1) % count;
-  const tx = pts[j].x - pts[best].x;
-  const ty = pts[j].y - pts[best].y;
-  const len = Math.hypot(tx, ty) || 1;
-  const nx = tx / len, ny = ty / len;
-  const rx = x - pts[best].x, ry = y - pts[best].y;
-  const along = cum[best] + Math.max(0, Math.min(len, rx * nx + ry * ny));
-  const lateral = rx * -ny + ry * nx;
-  return { idx: best, along: along % total, dist: Math.sqrt(bestD2), lateral, angle: Math.atan2(ty, tx) };
+// Curvature ahead of a distance: 0 = straight, 1 = tight hairpin. Used by AI + callouts.
+export function curvatureAt(track, d, ahead = 90) {
+  const a0 = trackPointAt(track, d).angle;
+  const a1 = trackPointAt(track, d + ahead).angle;
+  let da = a1 - a0;
+  while (da > Math.PI) da -= 2 * Math.PI;
+  while (da < -Math.PI) da += 2 * Math.PI;
+  return Math.min(1, Math.abs(da) / 1.9);
 }
 
-// Palm trees and rocks placed outside the road, deterministic per track.
-function buildDecorations(def, pts, cum, total) {
-  const rng = makeRng(def.seed * 7919 + 13);
-  const items = [];
-  let guard = 0;
-  while (items.length < 26 && guard++ < 400) {
-    const x = 30 + rng() * 1040;
-    const y = 30 + rng() * 660;
-    let clear = true;
-    for (let i = 0; i < pts.length; i += 6) {
-      const dx = pts[i].x - x, dy = pts[i].y - y;
-      if (dx * dx + dy * dy < 95 * 95) { clear = false; break; }
-    }
-    if (!clear) continue;
-    // Keep decorations out of the HUD column area on the left of the screen:
-    // world x < 90 is near the track edge anyway; allow it.
-    items.push({ x, y, kind: rng() < 0.72 ? 'palm' : 'rock', s: 0.8 + rng() * 0.5, rot: rng() * Math.PI * 2 });
+// Next named corner ahead of distance d (for the HUD callout).
+export function nextCorner(track, d) {
+  let best = null;
+  for (const c of track.corners) {
+    let dd = c.t * track.total - d;
+    if (dd < 0) dd += track.total;
+    if (!best || dd < best.dist) best = { ...c, dist: dd };
   }
-  return items;
+  return best;
+}
+
+// Nearest sample index to (x,y), searching around a hint first (cheap), full scan fallback.
+export function nearestIndex(track, x, y, hint = 0) {
+  const n = track.pts.length;
+  let best = hint, bd = Infinity;
+  const scan = (from, to) => {
+    for (let i = from; i < to; i++) {
+      const p = track.pts[i % n];
+      const dd = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
+      if (dd < bd) { bd = dd; best = i % n; }
+    }
+  };
+  scan(Math.max(0, hint - 80), hint + 80);
+  if (bd > 60 * 60) { scan(0, n); }
+  return best;
+}
+
+export function offTrackDistance(track, x, y, hint = 0) {
+  const i = nearestIndex(track, x, y, hint);
+  const p = track.pts[i];
+  return { dist: Math.hypot(p[0] - x, p[1] - y), index: i };
 }

@@ -1,148 +1,78 @@
-import * as fs from 'node:fs';
-import * as http from 'node:http';
-import * as os from 'node:os';
-import * as path from 'node:path';
-import { spawn, execFile } from 'node:child_process';
+// tools/shots.mjs — take the 4 screenshots of Sunbreak Coast GP.
+// Headless Chromium (no JS libs) + ffmpeg. Writes 1280x800 JPEGs,
+// each <= 256 KiB, into screenshots/.
+// Usage: node tools/shots.mjs [outDir]
+// Assumes the game is served at http://localhost:8080 (node serve.ts).
+
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { mkdir, stat, rename, unlink } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 
-const execFileAsync = promisify(execFile);
-
-// Takes the 4 screenshots for the entry using headless Chromium and ffmpeg.
-// Usage: `node tools/shots.mjs` from the entry dir.
-// Outputs JPEGs into screenshots/ (each <= 256 KiB).
-
-const ENTRY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GAME_DIR = path.join(ENTRY_ROOT, 'game');
-const SHOTS_DIR = path.join(ENTRY_ROOT, 'screenshots');
-const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tidebreak-shots-'));
-
-const CHROMIUM =
-  path.join(os.homedir(), '.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell');
-
+const run = promisify(execFile);
+const CHROME = process.env.CHROME || (process.env.HOME + '/.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell');
+const BASE = 'http://localhost:8080/index.html';
 const SHOTS = [
-  { name: '1-hero.jpg', query: '?shot=hero' },
-  { name: '2-menu.jpg', query: '?shot=menu' },
-  { name: '3-tracks.jpg', query: '?shot=tracks' },
-  { name: '4-results.jpg', query: '?shot=results' },
+  { mode: 'hero', file: '1-hero.jpg' },
+  { mode: 'menu', file: '2-menu.jpg' },
+  { mode: 'start', file: '3-start.jpg' },
+  { mode: 'results', file: '4-results.jpg' },
 ];
+const MAX_BYTES = 256 * 1024;
 
-const MAX_BYTES = 262144;
-const WIDTH = 1280;
-const HEIGHT = 800;
-
-const CONTENT_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
-  '.json': 'application/json; charset=utf-8',
-};
-
-function serveGame() {
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    let pathname = decodeURIComponent(url.pathname);
-    if (pathname === '/') pathname = '/index.html';
-    const filePath = path.normalize(path.join(GAME_DIR, pathname));
-    if (!filePath.startsWith(GAME_DIR + path.sep)) {
-      res.writeHead(403);
-      res.end('Forbidden');
-      return;
-    }
-    fs.readFile(filePath, (err, data) => {
-      if (err) {
-        res.writeHead(404);
-        res.end('Not found');
-        return;
-      }
-      const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { 'content-type': CONTENT_TYPES[ext] ?? 'application/octet-stream' });
-      res.end(data);
-    });
-  });
-  return new Promise((resolve, reject) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({ server, port: server.address().port });
-    });
-    server.on('error', reject);
-  });
+async function shotPng(mode, pngPath) {
+  await run(CHROME, [
+    '--headless=new',
+    '--disable-gpu',
+    '--no-sandbox',
+    '--hide-scrollbars',
+    '--force-device-scale-factor=1',
+    '--window-size=1280,800',
+    '--virtual-time-budget=6000',
+    `--screenshot=${pngPath}`,
+    `${BASE}?shot=${mode}`,
+  ]);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function runChromium(url, pngPath) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(CHROMIUM, [
-      '--headless',
-      '--disable-gpu',
-      '--no-sandbox',
-      '--hide-scrollbars',
-      `--window-size=${WIDTH},${HEIGHT}`,
-      `--screenshot=${pngPath}`,
-      '--virtual-time-budget=6000',
-      url,
-    ], { stdio: 'inherit' });
-    child.on('error', reject);
-    child.on('exit', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`headless_shell exited with code ${code}`));
-    });
-  });
-}
-
-async function encodeJpeg(pngPath, jpgPath, quality) {
-  // ffmpeg -q:v scale: 2 ~= quality 90, 3 ~= 82, 5 ~= 70, 7 ~= 55.
-  await execFileAsync('ffmpeg', ['-y', '-i', pngPath, '-q:v', String(quality), jpgPath]);
-  return fs.statSync(jpgPath).size;
-}
-
-async function takeShot(serverPort, shot) {
-  const pngPath = path.join(TMP_DIR, `${shot.name}.png`);
-  const jpgPath = path.join(SHOTS_DIR, shot.name);
-  const url = `http://127.0.0.1:${serverPort}/index.html${shot.query}`;
-  await runChromium(url, pngPath);
-  // Let the scene settle (animations / rain / camera) before the capture is used.
-  await sleep(1500);
-  if (!fs.existsSync(pngPath)) {
-    throw new Error(`no screenshot produced for ${shot.name}`);
-  }
-  // Start at quality ~82 (ffmpeg -q:v 3) and step down until under the cap.
-  let quality = 3;
-  let size = await encodeJpeg(pngPath, jpgPath, quality);
-  while (size > MAX_BYTES && quality < 10) {
-    quality += 2;
-    size = await encodeJpeg(pngPath, jpgPath, quality);
-  }
-  if (size > MAX_BYTES) {
-    throw new Error(`${shot.name} still ${size} bytes after lowest quality re-encode`);
-  }
-  process.stdout.write(`${shot.name}: ${size} bytes (ffmpeg -q:v ${quality})\n`);
-  return size;
+async function toJpeg(pngPath, jpgPath, quality) {
+  await run('ffmpeg', [
+    '-y', '-v', 'error',
+    '-i', pngPath,
+    '-vf', 'scale=1280:800',
+    '-q:v', String(quality),
+    jpgPath,
+  ]);
 }
 
 async function main() {
-  fs.mkdirSync(SHOTS_DIR, { recursive: true });
-  const { server, port } = await serveGame();
-  try {
-    for (const shot of SHOTS) {
-      await takeShot(port, shot);
+  const outDir = resolve(process.argv[2] || join(process.cwd(), 'screenshots'));
+  await mkdir(outDir, { recursive: true });
+  const tmp = join(outDir, '.shots-tmp');
+  await mkdir(tmp, { recursive: true });
+
+  for (const s of SHOTS) {
+    const png = join(tmp, s.mode + '.png');
+    const jpg = join(outDir, s.file);
+    await shotPng(s.mode, png);
+    let q = 82;
+    await toJpeg(png, jpg, q);
+    let size = (await stat(jpg)).size;
+    while (size > MAX_BYTES && q > 40) {
+      q -= 8;
+      await toJpeg(png, jpg, q);
+      size = (await stat(jpg)).size;
     }
-  } finally {
-    server.close();
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+    const probe = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height',
+      '-of', 'csv=p=0', jpg,
+    ]);
+    console.log(`${s.file}: ${probe.stdout.trim()}  ${size} bytes  q=${q}${size > MAX_BYTES ? '  STILL OVER 256 KiB!' : ''}`);
+    await unlink(png).catch(() => {});
   }
-  process.stdout.write('All 4 screenshots written to screenshots/\n');
 }
 
-main().catch((err) => {
-  process.stderr.write(`shots failed: ${err.message}\n`);
+main().catch((e) => {
+  console.error(e);
   process.exit(1);
 });

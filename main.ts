@@ -7,7 +7,7 @@
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError } from './vendor/makefun-game.ts';
@@ -18,8 +18,13 @@ const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 // Start from a clean output directory so a stale file from an earlier
 // run can never leak into the entry or break byte-identical reruns.
-rmSync(out, { recursive: true, force: true });
+// Clear the contents without removing `out` itself: the grader hands
+// us /output as a writable directory under a read-only `/`, so
+// deleting /output itself fails with EACCES.
 mkdirSync(out, { recursive: true });
+for (const entry of readdirSync(out)) {
+  rmSync(join(out, entry), { recursive: true, force: true });
+}
 
 const gameSrc = join(here, 'game');
 const shotsSrc = join(here, 'screenshots');
